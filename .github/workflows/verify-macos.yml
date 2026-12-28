@@ -30,10 +30,23 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: npm install
-      - name: Build signed DMG
+      - name: Build signed application
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: npm run tauri build -- --target ${{ matrix.target }} --bundles dmg
+        run: npm run tauri build -- --target ${{ matrix.target }} --bundles app
+      - name: Create DMG without Finder automation
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/${{ matrix.target }}/release/bundle"
+          app="$bundle/macos/Cardex RSP.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          staging=$(mktemp -d)
+          ditto "$app" "$staging/Cardex RSP.app"
+          ln -s /Applications "$staging/Applications"
+          mkdir -p "$bundle/dmg"
+          dmg="$bundle/dmg/Cardex_RSP_1.0.1_${{ matrix.arch }}.dmg"
+          hdiutil create -volname "Cardex RSP" -srcfolder "$staging" -format UDZO -ov "$dmg"
       - name: Verify disk image and application signature
         shell: bash
         run: |
