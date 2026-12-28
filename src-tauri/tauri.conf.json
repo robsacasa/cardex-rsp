@@ -1,20 +1,20 @@
 {
-  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "cardex-rsp",
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Cardex RSP",
   "version": "1.0.0",
-  "identifier": "com.rob.cardex-rsp",
+  "identifier": "com.robsacasa.cardex-rsp",
   "build": {
-    "frontendDist": "../dist",
-    "devUrl": "http://localhost:5173",
     "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "cardex-rsp",
-        "width": 800,
-        "height": 600,
+        "title": "Cardex RSP",
+        "width": 1200,
+        "height": 800,
         "resizable": true,
         "fullscreen": false
       }
@@ -26,15 +26,22 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "android": {
-      "debugApplicationIdSuffix": ".debug"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/robsacasa/cardex-rsp/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4N0JEMTg0QUVDQjI5RjMKUldUektjdXVoTkY3S0pTK0JqT3N2TkltMExVZVg0MzZVRG1LRTdQeGtiM3dTUDh5UC9XQVo2UmsK"
     }
   }
 }

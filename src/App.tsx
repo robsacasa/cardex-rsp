@@ -2,6 +2,8 @@ import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { check } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import {
   ShieldCheck,
   HardDrive,
@@ -16,7 +18,9 @@ import {
   CheckCircle2,
   Loader2,
   Scan,
+  Download,
 } from "lucide-react";
+import { getCurrentYear } from "./engines/renamer";
 
 type WorkflowType = "backup" | "single" | "multicam";
 
@@ -58,7 +62,12 @@ function formatBytes(bytes: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
+const STORAGE_BACKUP_PHOTOS = "cardex_backup_photos_dest";
+const STORAGE_BACKUP_VIDEOS = "cardex_backup_videos_dest";
+
 export default function App() {
+  const currentYear = getCurrentYear();
+
   const [workflow, setWorkflow] = useState<WorkflowType>("single");
   const [sourcePath, setSourcePath] = useState<string>("");
   const [drives, setDrives] = useState<string[]>([]);
@@ -67,6 +76,27 @@ export default function App() {
   const [photosDest, setPhotosDest] = useState<string>("");
   const [videosDest, setVideosDest] = useState<string>("");
   const [includeJpg, setIncludeJpg] = useState<boolean>(true);
+
+  // Backup opcional
+  const [enableBackup, setEnableBackup] = useState<boolean>(false);
+  const [backupPhotosDest, setBackupPhotosDest] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_BACKUP_PHOTOS) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [backupVideosDest, setBackupVideosDest] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_BACKUP_VIDEOS) || "";
+    } catch {
+      return "";
+    }
+  });
+
+  // Updater
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
 
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
@@ -87,6 +117,22 @@ export default function App() {
       unlistenPromise.then((unlisten) => unlisten());
     };
   }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_BACKUP_PHOTOS, backupPhotosDest);
+    } catch {
+      // ignore
+    }
+  }, [backupPhotosDest]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_BACKUP_VIDEOS, backupVideosDest);
+    } catch {
+      // ignore
+    }
+  }, [backupVideosDest]);
 
   async function detectDrives() {
     try {
@@ -111,6 +157,35 @@ export default function App() {
       }
     } catch (err) {
       setError(String(err));
+    }
+  }
+
+  async function handleCheckUpdates() {
+    setError(null);
+    setUpdateMessage(null);
+    setIsCheckingUpdate(true);
+    try {
+      const update = await check();
+      if (!update) {
+        setUpdateMessage("Ya tienes la última versión de Cardex RSP.");
+        return;
+      }
+
+      const accept = window.confirm(
+        `Nueva versión disponible: v${update.version}\n¿Deseas descargarla e instalarla ahora?`
+      );
+      if (!accept) return;
+
+      setUpdateMessage(`Descargando e instalando v${update.version}...`);
+      await update.downloadAndInstall();
+      await relaunch();
+    } catch (err) {
+      console.error("Error al buscar actualizaciones:", err);
+      setError(
+        "No se pudo verificar si hay actualizaciones. Verifica tu conexión o que el repositorio/release sea público."
+      );
+    } finally {
+      setIsCheckingUpdate(false);
     }
   }
 
@@ -170,10 +245,14 @@ export default function App() {
           source_path: sourcePath.trim(),
           client: client.trim(),
           event: event.trim(),
+          year: currentYear,
           photos_dest: photosDest.trim(),
           videos_dest: finalVideosDest,
           workflow,
           include_jpg: includeJpg,
+          backup_enabled: enableBackup,
+          backup_photos_dest: enableBackup ? backupPhotosDest.trim() : "",
+          backup_videos_dest: enableBackup ? backupVideosDest.trim() : "",
         },
       });
       setSummary(res);
@@ -201,7 +280,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0a0b0d] text-zinc-100 p-6 font-sans selection:bg-emerald-500/30">
       <div className="mx-auto max-w-4xl space-y-6">
         {/* Header */}
-        <header className="flex items-center justify-between border-b border-zinc-800/80 pb-5">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-5">
           <div className="flex items-center gap-3.5">
             <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
               <ShieldCheck className="h-6 w-6" />
@@ -215,10 +294,40 @@ export default function App() {
               </p>
             </div>
           </div>
-          <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono text-xs text-zinc-400">
-            v1.0.0
-          </span>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCheckUpdates}
+              disabled={isCheckingUpdate}
+              className="flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+            >
+              {isCheckingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {isCheckingUpdate ? "Buscando..." : "Buscar actualización"}
+            </button>
+            <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-400">
+              v1.0.0
+            </span>
+          </div>
         </header>
+
+        {/* Mensaje de actualización */}
+        {updateMessage && (
+          <div className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-300">
+            <span>{updateMessage}</span>
+            <button
+              type="button"
+              onClick={() => setUpdateMessage(null)}
+              className="text-zinc-400 hover:text-zinc-200"
+            >
+              Cerrar
+            </button>
+          </div>
+        )}
 
         {/* 1. Flujo de trabajo */}
         <section className="space-y-3">
@@ -362,12 +471,14 @@ export default function App() {
               />
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">Evento / Sesión</label>
+              <label className="text-xs text-zinc-400">
+                Evento / Sesión ({currentYear})
+              </label>
               <input
                 type="text"
                 value={event}
                 onChange={(e) => setEvent(e.target.value)}
-                placeholder="Ej. Entrevistas 2026"
+                placeholder={`Ej. Entrevistas ${currentYear}`}
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
               />
             </div>
@@ -415,7 +526,68 @@ export default function App() {
             </div>
           </div>
 
-          {/* Checkbox + botón iniciar */}
+          {/* Backup opcional */}
+          <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/40 p-3.5">
+            <label className="flex cursor-pointer items-center gap-2.5 text-sm text-zinc-200 select-none">
+              <input
+                type="checkbox"
+                checked={enableBackup}
+                onChange={(e) => setEnableBackup(e.target.checked)}
+                className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+              />
+              <span>Hacer backup adicional (opcional)</span>
+            </label>
+
+            {enableBackup && (
+              <div className="mt-3 grid grid-cols-1 gap-3 pl-6 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="text-xs text-zinc-400">
+                    Ruta backup Fotos
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={backupPhotosDest}
+                      onChange={(e) => setBackupPhotosDest(e.target.value)}
+                      placeholder="Ej. E:\Backup\Fotos"
+                      className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => pickFolder(setBackupPhotosDest)}
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 transition hover:bg-zinc-800"
+                    >
+                      Browse
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs text-zinc-400">
+                    Ruta backup Videos
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={backupVideosDest}
+                      onChange={(e) => setBackupVideosDest(e.target.value)}
+                      placeholder="Ej. E:\Backup\Videos"
+                      className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => pickFolder(setBackupVideosDest)}
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 transition hover:bg-zinc-800"
+                    >
+                      Browse
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Checkbox JPG + botón iniciar */}
           <div className="flex flex-col items-start justify-between gap-4 pt-2 sm:flex-row sm:items-center">
             <label className="flex cursor-pointer items-center gap-2.5 text-sm text-zinc-300">
               <input

@@ -25,10 +25,18 @@ pub struct IngestRequest {
     pub source_path: String,
     pub client: String,
     pub event: String,
+    #[serde(default)]
+    pub year: Option<u64>,
     pub photos_dest: String,
     pub videos_dest: String,
     pub workflow: String,
     pub include_jpg: bool,
+    #[serde(default)]
+    pub backup_enabled: bool,
+    #[serde(default)]
+    pub backup_photos_dest: String,
+    #[serde(default)]
+    pub backup_videos_dest: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -209,7 +217,9 @@ fn copy_and_verify(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
             break;
         }
         src_hasher.update(&buffer[..n]);
-        dst_file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+        dst_file
+            .write_all(&buffer[..n])
+            .map_err(|e| e.to_string())?;
         total_bytes += n as u64;
     }
 
@@ -310,7 +320,14 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         .filter_map(|(p, _)| fs::metadata(p).ok().map(|m| m.len()))
         .sum();
 
-    let year = current_year();
+    let year = request
+        .year
+        .filter(|&y| y > 1900)
+        .unwrap_or_else(current_year);
+
+    let backup_photos_root = request.backup_photos_dest.trim().to_string();
+    let backup_videos_root = request.backup_videos_dest.trim().to_string();
+
     let mut history = load_history();
     let mut photo_seq: usize = 1;
     let mut video_seq: usize = 1;
@@ -322,8 +339,13 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         "=== Cardex RSP - Reporte de Ingesta ===".to_string(),
         format!("Cliente: {}", request.client),
         format!("Evento: {}", request.event),
+        format!("Año: {}", year),
         format!("Flujo: {}", request.workflow),
         format!("Origen: {}", request.source_path),
+        format!(
+            "Backup adicional: {}",
+            if request.backup_enabled { "Sí" } else { "No" }
+        ),
         format!("Total archivos: {}", total_files),
         "----------------------------------------".to_string(),
     ];
@@ -337,33 +359,82 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
             .and_then(|n| n.to_str())
             .unwrap_or("archivo");
 
-        let ext = file_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-        let dest_path = if request.workflow == "backup" {
+        let (dest_path, backup_path) = if request.workflow == "backup" {
             let rel = file_path.strip_prefix(&source_root).unwrap_or(&file_path);
-            PathBuf::from(&request.photos_dest)
+            let primary = PathBuf::from(&request.photos_dest)
                 .join(&request.client)
                 .join(&request.event)
-                .join(rel)
+                .join(rel);
+
+            let backup = if request.backup_enabled {
+                if is_photo && !backup_photos_root.is_empty() {
+                    Some(
+                        PathBuf::from(&backup_photos_root)
+                            .join(&request.client)
+                            .join(&request.event)
+                            .join(rel),
+                    )
+                } else if !is_photo && !backup_videos_root.is_empty() {
+                    Some(
+                        PathBuf::from(&backup_videos_root)
+                            .join(&request.client)
+                            .join(&request.event)
+                            .join(rel),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            (primary, backup)
         } else if is_photo {
             let new_name = build_file_name(year, &request.client, &request.event, photo_seq, ext);
             photo_seq += 1;
-            PathBuf::from(&request.photos_dest)
+            let primary = PathBuf::from(&request.photos_dest)
                 .join(&request.client)
                 .join(&request.event)
                 .join("Fotos")
-                .join(new_name)
+                .join(&new_name);
+
+            let backup = if request.backup_enabled && !backup_photos_root.is_empty() {
+                Some(
+                    PathBuf::from(&backup_photos_root)
+                        .join(&request.client)
+                        .join(&request.event)
+                        .join("Fotos")
+                        .join(&new_name),
+                )
+            } else {
+                None
+            };
+
+            (primary, backup)
         } else {
             let new_name = build_file_name(year, &request.client, &request.event, video_seq, ext);
             video_seq += 1;
-            PathBuf::from(&request.videos_dest)
+            let primary = PathBuf::from(&request.videos_dest)
                 .join(&request.client)
                 .join(&request.event)
                 .join("Videos")
-                .join(new_name)
+                .join(&new_name);
+
+            let backup = if request.backup_enabled && !backup_videos_root.is_empty() {
+                Some(
+                    PathBuf::from(&backup_videos_root)
+                        .join(&request.client)
+                        .join(&request.event)
+                        .join("Videos")
+                        .join(&new_name),
+                )
+            } else {
+                None
+            };
+
+            (primary, backup)
         };
 
         let _ = app.emit(
@@ -398,6 +469,48 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
                     dest_path.display(),
                     hex
                 ));
+
+                // Backup adicional opcional (si está activado y tiene ruta configurada)
+                if let Some(b_path) = backup_path {
+                    let _ = app.emit(
+                        "ingest-progress",
+                        IngestProgress {
+                            current_file: original_name.to_string(),
+                            processed_files,
+                            total_files,
+                            processed_bytes,
+                            total_bytes,
+                            speed_mbps: {
+                                let elapsed = start_time.elapsed().as_secs_f64();
+                                if elapsed > 0.0 {
+                                    (processed_bytes as f64 / (1024.0 * 1024.0)) / elapsed
+                                } else {
+                                    0.0
+                                }
+                            },
+                            status: "Creando backup y verificando...".to_string(),
+                        },
+                    );
+
+                    match copy_and_verify(&dest_path, &b_path) {
+                        Ok((_, b_hash)) => {
+                            let b_hex = format!("{:016x}", b_hash);
+                            report_lines.push(format!(
+                                "[OK BACKUP] {} -> {} (xxHash64: {})",
+                                original_name,
+                                b_path.display(),
+                                b_hex
+                            ));
+                        }
+                        Err(b_err) => {
+                            errors.push(format!("Backup error en {}: {}", original_name, b_err));
+                            report_lines.push(format!(
+                                "[ERROR BACKUP] {}: {}",
+                                original_name, b_err
+                            ));
+                        }
+                    }
+                }
             }
             Err(err) => {
                 errors.push(err.clone());
@@ -442,6 +555,8 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if cfg!(debug_assertions) {

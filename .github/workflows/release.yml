@@ -6,27 +6,22 @@ on:
       - 'v*'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   build:
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
-            args: '--target aarch64-apple-darwin' # macOS Apple Silicon (M1/M2/M3/M4)
-            target: 'aarch64-apple-darwin'
+            args: '--target aarch64-apple-darwin'
           - platform: macos-13
-            args: '--target x86_64-apple-darwin' # macOS Intel
-            target: 'x86_64-apple-darwin'
+            args: '--target x86_64-apple-darwin'
           - platform: windows-latest
             args: ''
-            target: ''
 
     runs-on: ${{ matrix.platform }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,7 +34,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || matrix.platform == 'macos-13' && 'x86_64-apple-darwin' || '' }}
 
       - name: Install frontend dependencies
         run: npm install
@@ -48,10 +43,12 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
           tagName: v__VERSION__
           releaseName: 'Cardex RSP v__VERSION__'
           releaseBody: 'Descarga la versión para macOS Apple Silicon (.dmg), macOS Intel (.dmg) o Windows (.exe / .msi).'
           releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true
           args: ${{ matrix.args }}

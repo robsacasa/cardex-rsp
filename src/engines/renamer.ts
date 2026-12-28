@@ -5,17 +5,26 @@ function sanitizeSegment(text: string): string {
     .replace(/\s+/g, '');
 }
 
+export function getCurrentYear(): number {
+  return new Date().getFullYear();
+}
+
 export function buildFileName(
-  year: number,
+  year: number | undefined | null,
   clientOrEvent: string,
   sessionName: string,
   sequenceNumber: number,
   extension: string
 ): string {
+  const resolvedYear =
+    typeof year === 'number' && !Number.isNaN(year) && year > 1900
+      ? year
+      : getCurrentYear();
+
   const cleanClient = sanitizeSegment(clientOrEvent) || 'Cliente';
   const cleanSession = sanitizeSegment(sessionName) || 'Sesion';
   const seq = String(sequenceNumber).padStart(4, '0');
   const cleanExt = extension.replace(/^\./, '').toLowerCase();
 
-  return `${year} - ${cleanClient} - ${cleanSession} - ${seq}.${cleanExt}`;
+  return `${resolvedYear} - ${cleanClient} - ${cleanSession} - ${seq}.${cleanExt}`;
 }
