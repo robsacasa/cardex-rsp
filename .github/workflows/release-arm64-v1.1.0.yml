@@ -1,0 +1,75 @@
+name: Cardex RSP 1.1.0 - Apple Silicon on Intel runner
+
+on:
+  push:
+    branches: [fix/arm64-v1.1.0-release]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  arm64:
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    steps:
+      - name: Checkout the exact v1.1.0 application source
+        uses: actions/checkout@v4
+        with:
+          ref: ee3d201596a237b8b0968b0cf51f3bfcf154a7fc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: npm install
+      - name: Cross-compile ad-hoc signed ARM64 application
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node -p 'require("./package.json").version')" = 1.1.0
+          override=$(mktemp /tmp/cardex-config.XXXXXX.json)
+          printf '%s\n' '{"bundle":{"macOS":{"signingIdentity":"-"}}}' > "$override"
+          npm run tauri build -- --target aarch64-apple-darwin --bundles app --config "$override"
+      - name: Build and verify ARM64 disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/aarch64-apple-darwin/release/bundle"
+          app="$bundle/macos/Cardex RSP.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          staging=$(mktemp -d)
+          ditto "$app" "$staging/Cardex RSP.app"
+          ln -s /Applications "$staging/Applications"
+          mkdir -p "$bundle/dmg"
+          dmg="$bundle/dmg/Cardex.RSP_1.1.0_aarch64.dmg"
+          hdiutil create -volname "Cardex RSP" -srcfolder "$staging" -format UDZO -ov "$dmg"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount" 2>/dev/null || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          installed="$mount/Cardex RSP.app"
+          codesign --verify --deep --strict --verbose=2 "$installed"
+          exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$installed/Contents/Info.plist")
+          test "$(lipo -archs "$installed/Contents/MacOS/$exec_name")" = arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed/Contents/Info.plist")" = 1.1.0
+          spctl --assess --type execute --verbose=4 "$installed" || echo 'Not notarized; Gatekeeper may block opening.'
+          shasum -a 256 "$dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardex-1.1.0-apple-silicon
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/Cardex.RSP_1.1.0_aarch64.dmg
+          if-no-files-found: error
+          retention-days: 7
+      - name: Add verified ARM64 DMG to the existing v1.1.0 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ee3d201596a237b8b0968b0cf51f3bfcf154a7fc
+          gh release view v1.1.0 --repo robsacasa/cardex-rsp >/dev/null
+          gh release upload v1.1.0 'src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/Cardex.RSP_1.1.0_aarch64.dmg' --repo robsacasa/cardex-rsp
