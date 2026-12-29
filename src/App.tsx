@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { open } from "@tauri-apps/plugin-dialog";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -19,6 +20,9 @@ import {
   Loader2,
   Scan,
   Download,
+  Clock,
+  Plus,
+  X,
 } from "lucide-react";
 import { getCurrentYear } from "./engines/renamer";
 
@@ -34,6 +38,16 @@ interface ScanResult {
   already_ingested: number;
   new_files: number;
   safe_to_format: boolean;
+  camera_model: string | null;
+  first_capture: string | null;
+  last_capture: string | null;
+}
+
+// Una tarjeta de una cámara dentro de un evento multicámara
+interface CameraCard {
+  path: string;
+  camera: string;
+  scan: ScanResult;
 }
 
 interface IngestProgress {
@@ -51,6 +65,7 @@ interface IngestSummary {
   total_bytes: number;
   verified_ok: number;
   errors: string[];
+  notes: string[];
   report_path: string;
 }
 
@@ -60,6 +75,24 @@ function formatBytes(bytes: number): string {
   if (gb >= 0.01) return `${gb.toFixed(2)} GB`;
   const mb = bytes / (1024 * 1024);
   return `${mb.toFixed(1)} MB`;
+}
+
+// "2026-12-28T14:02:10" -> "28/12/2026 14:02"
+function formatCapture(value: string): string {
+  const [date, time] = value.split("T");
+  return `${date.split("-").reverse().join("/")} ${time.slice(0, 5)}`;
+}
+
+// El horario de la tarjeta no se cruza con el de ninguna otra: posible reloj mal puesto
+function isClockSuspicious(card: CameraCard, all: CameraCard[]): boolean {
+  const { first_capture: first, last_capture: last } = card.scan;
+  const others = all.filter(
+    (c) => c !== card && c.scan.first_capture && c.scan.last_capture
+  );
+  if (!first || !last || others.length === 0) return false;
+  return !others.some(
+    (c) => first <= c.scan.last_capture! && last >= c.scan.first_capture!
+  );
 }
 
 const STORAGE_BACKUP_PHOTOS = "cardex_backup_photos_dest";
@@ -76,6 +109,10 @@ export default function App() {
   const [photosDest, setPhotosDest] = useState<string>("");
   const [videosDest, setVideosDest] = useState<string>("");
   const [includeJpg, setIncludeJpg] = useState<boolean>(true);
+
+  // Evento multicámara: una entrada por tarjeta
+  const [cards, setCards] = useState<CameraCard[]>([]);
+  const [clocksConfirmed, setClocksConfirmed] = useState<boolean>(false);
 
   // Backup opcional
   const [enableBackup, setEnableBackup] = useState<boolean>(false);
@@ -95,6 +132,7 @@ export default function App() {
   });
 
   // Updater
+  const [appVersion, setAppVersion] = useState<string>("");
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
 
@@ -106,8 +144,26 @@ export default function App() {
   const [progress, setProgress] = useState<IngestProgress | null>(null);
   const [summary, setSummary] = useState<IngestSummary | null>(null);
 
+  const isMulticam = workflow === "multicam";
+
+  // En multicámara, los contadores suman todas las tarjetas de la lista
+  const sum = (key: "raw_count" | "jpg_count" | "video_count" | "total_files" | "total_bytes") =>
+    cards.reduce((total, c) => total + c.scan[key], 0);
+  const activeScan = !isMulticam
+    ? scanResult
+    : cards.length > 0
+    ? {
+        raw_count: sum("raw_count"),
+        jpg_count: sum("jpg_count"),
+        video_count: sum("video_count"),
+        total_files: sum("total_files"),
+        total_bytes: sum("total_bytes"),
+      }
+    : null;
+
   useEffect(() => {
     detectDrives();
+    getVersion().then(setAppVersion).catch(() => {});
 
     const unlistenPromise = listen<IngestProgress>("ingest-progress", (e) => {
       setProgress(e.payload);
@@ -194,6 +250,10 @@ export default function App() {
       setError("Selecciona o escribe la ruta de la tarjeta de memoria.");
       return;
     }
+    if (isMulticam && cards.some((c) => c.path === sourcePath.trim())) {
+      setError("Esa tarjeta ya está en la lista.");
+      return;
+    }
     setError(null);
     setSummary(null);
     setIsScanning(true);
@@ -201,10 +261,24 @@ export default function App() {
       const result = await invoke<ScanResult>("scan_card", {
         path: sourcePath.trim(),
         includeJpg,
+        includeTimes: isMulticam,
       });
-      setScanResult(result);
+      if (!isMulticam) {
+        setScanResult(result);
+      } else if (result.total_files === 0) {
+        setError("Esa tarjeta no tiene fotos ni videos.");
+      } else {
+        const model = result.camera_model ?? "Cámara";
+        setCards((prev) => {
+          const taken = prev.map((c) => c.camera);
+          let camera = model;
+          for (let n = 2; taken.includes(camera); n++) camera = `${model} (${n})`;
+          return [...prev, { path: sourcePath.trim(), camera, scan: result }];
+        });
+        setSourcePath("");
+      }
     } catch (err) {
-      setScanResult(null);
+      if (!isMulticam) setScanResult(null);
       setError(String(err));
     } finally {
       setIsScanning(false);
@@ -212,7 +286,7 @@ export default function App() {
   }
 
   async function handleStartIngest() {
-    if (!scanResult || scanResult.total_files === 0) {
+    if (!activeScan || activeScan.total_files === 0) {
       setError("Primero escanea una tarjeta con archivos.");
       return;
     }
@@ -225,6 +299,12 @@ export default function App() {
       return;
     }
     const finalVideosDest = videosDest.trim() || photosDest.trim();
+    const backupPhotos = backupPhotosDest.trim() || backupVideosDest.trim();
+    const backupVideos = backupVideosDest.trim() || backupPhotosDest.trim();
+    if (enableBackup && !backupPhotos) {
+      setError("Activaste el backup adicional: selecciona en qué carpeta guardarlo.");
+      return;
+    }
 
     setError(null);
     setSummary(null);
@@ -232,9 +312,9 @@ export default function App() {
     setProgress({
       current_file: "Preparando...",
       processed_files: 0,
-      total_files: scanResult.total_files,
+      total_files: activeScan.total_files,
       processed_bytes: 0,
-      total_bytes: scanResult.total_bytes,
+      total_bytes: activeScan.total_bytes,
       speed_mbps: 0,
       status: "Iniciando ingesta...",
     });
@@ -243,6 +323,9 @@ export default function App() {
       const res = await invoke<IngestSummary>("start_ingest", {
         request: {
           source_path: sourcePath.trim(),
+          sources: isMulticam
+            ? cards.map((c) => ({ path: c.path, camera: c.camera.trim() }))
+            : [],
           client: client.trim(),
           event: event.trim(),
           year: currentYear,
@@ -251,11 +334,15 @@ export default function App() {
           workflow,
           include_jpg: includeJpg,
           backup_enabled: enableBackup,
-          backup_photos_dest: enableBackup ? backupPhotosDest.trim() : "",
-          backup_videos_dest: enableBackup ? backupVideosDest.trim() : "",
+          backup_photos_dest: enableBackup ? backupPhotos : "",
+          backup_videos_dest: enableBackup ? backupVideos : "",
         },
       });
       setSummary(res);
+      // Obliga a escanear de nuevo: repetir la misma tarjeta crearía duplicados
+      setScanResult(null);
+      setCards([]);
+      setClocksConfirmed(false);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -264,8 +351,9 @@ export default function App() {
   }
 
   const canStart =
-    !!scanResult &&
-    scanResult.total_files > 0 &&
+    !!activeScan &&
+    activeScan.total_files > 0 &&
+    (!isMulticam || clocksConfirmed) &&
     !isIngesting &&
     !isScanning;
 
@@ -309,9 +397,11 @@ export default function App() {
               )}
               {isCheckingUpdate ? "Buscando..." : "Buscar actualización"}
             </button>
-            <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-400">
-              v1.0.0
-            </span>
+            {appVersion && (
+              <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-400">
+                v{appVersion}
+              </span>
+            )}
           </div>
         </header>
 
@@ -397,10 +487,36 @@ export default function App() {
                 Evento multicámara
               </div>
               <p className="mt-1.5 text-xs text-zinc-400">
-                Ordena y consolida varias tarjetas de un mismo evento.
+                Junta las tarjetas de varias cámaras y las ordena por hora de captura.
               </p>
             </button>
           </div>
+
+          {isMulticam && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-950/20 p-4 text-xs text-amber-200">
+              <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div className="space-y-1.5">
+                <p className="text-sm font-medium text-amber-100">
+                  Todas las cámaras deben tener la misma fecha y hora desde antes del evento.
+                </p>
+                <p>
+                  Cardex ordena y numera las fotos según la hora que guardó cada
+                  cámara. Si una estaba mal, sus fotos quedan fuera de lugar.
+                </p>
+                <p>
+                  ¿No las sincronizaste? Usa{" "}
+                  <button
+                    type="button"
+                    onClick={() => setWorkflow("single")}
+                    className="font-medium text-amber-100 underline underline-offset-2 hover:text-white"
+                  >
+                    Tarjeta individual
+                  </button>{" "}
+                  con cada tarjeta: se numeran una después de otra, sin mezclarse.
+                </p>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* 2. Tarjeta de memoria y proyecto */}
@@ -450,13 +566,98 @@ export default function App() {
               >
                 {isScanning ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
+                ) : isMulticam ? (
+                  <Plus className="h-4 w-4" />
                 ) : (
                   <Scan className="h-4 w-4" />
                 )}
-                {isScanning ? "Escaneando..." : "Escanear tarjeta"}
+                {isScanning
+                  ? "Escaneando..."
+                  : isMulticam
+                  ? "Agregar tarjeta"
+                  : "Escanear tarjeta"}
               </button>
             </div>
           </div>
+
+          {/* Tarjetas del evento multicámara */}
+          {isMulticam && (
+            <div className="space-y-2.5">
+              {cards.map((card) => (
+                <div
+                  key={card.path}
+                  className="space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-950/40 p-3.5"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Camera className="h-4 w-4 shrink-0 text-emerald-400" />
+                    <input
+                      type="text"
+                      aria-label={`Nombre de la cámara de ${card.path}`}
+                      value={card.camera}
+                      disabled={isIngesting}
+                      onChange={(e) => {
+                        const camera = e.target.value;
+                        setCards((prev) =>
+                          prev.map((c) => (c.path === card.path ? { ...c, camera } : c))
+                        );
+                      }}
+                      placeholder="Ej. Cámara A"
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      aria-label={`Quitar ${card.camera || card.path}`}
+                      disabled={isIngesting}
+                      onClick={() =>
+                        setCards((prev) => prev.filter((c) => c.path !== card.path))
+                      }
+                      className="rounded-lg p-2 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-400">
+                    <span className="break-all font-mono">{card.path}</span>
+                    <span>
+                      {card.scan.photo_count} fotos, {card.scan.video_count} videos
+                    </span>
+                    {card.scan.first_capture && card.scan.last_capture && (
+                      <span className="text-zinc-200">
+                        De {formatCapture(card.scan.first_capture)} a{" "}
+                        {formatCapture(card.scan.last_capture)}
+                      </span>
+                    )}
+                  </div>
+                  {isClockSuspicious(card, cards) && (
+                    <p className="flex items-start gap-1.5 text-xs text-amber-300">
+                      <AlertCircle className="mt-px h-3.5 w-3.5 shrink-0" />
+                      Su horario no coincide con el de ninguna otra tarjeta. Revisa que
+                      esta cámara tuviera bien la fecha y la hora.
+                    </p>
+                  )}
+                </div>
+              ))}
+
+              <p className="text-xs text-zinc-400">
+                Agrega todas las tarjetas antes de iniciar. Si solo tienes un lector,
+                copia antes cada tarjeta con Respaldo de campo, cada una con un nombre
+                de evento distinto, y agrega aquí esas carpetas.
+              </p>
+
+              {cards.length > 0 && (
+                <label className="flex cursor-pointer items-start gap-2.5 text-sm text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={clocksConfirmed}
+                    onChange={(e) => setClocksConfirmed(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+                  />
+                  Confirmo que todas las cámaras tenían la misma fecha y hora antes del
+                  evento
+                </label>
+              )}
+            </div>
+          )}
 
           {/* Cliente y Evento */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -537,6 +738,10 @@ export default function App() {
               />
               <span>Hacer backup adicional (opcional)</span>
             </label>
+            <p className="mt-1.5 pl-6 text-xs text-zinc-400">
+              Cada archivo se guarda con el mismo nombre y carpeta que en el disco
+              principal.
+            </p>
 
             {enableBackup && (
               <div className="mt-3 grid grid-cols-1 gap-3 pl-6 sm:grid-cols-2">
@@ -620,7 +825,7 @@ export default function App() {
         </section>
 
         {/* Tarjetas de resultado de escaneo (RAW / JPG / Videos) */}
-        {scanResult && (
+        {activeScan && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               {/* Tarjeta RAW */}
@@ -630,7 +835,7 @@ export default function App() {
                 </div>
                 <div>
                   <div className="text-lg font-semibold leading-tight text-zinc-100">
-                    {scanResult.raw_count}
+                    {activeScan.raw_count}
                   </div>
                   <div className="text-xs text-zinc-400">RAW encontrados</div>
                 </div>
@@ -643,7 +848,7 @@ export default function App() {
                 </div>
                 <div>
                   <div className="text-lg font-semibold leading-tight text-zinc-100">
-                    {scanResult.jpg_count}
+                    {activeScan.jpg_count}
                   </div>
                   <div className="text-xs text-zinc-400">
                     JPG / HEIF encontrados
@@ -658,7 +863,7 @@ export default function App() {
                 </div>
                 <div>
                   <div className="text-lg font-semibold leading-tight text-zinc-100">
-                    {scanResult.video_count}
+                    {activeScan.video_count}
                   </div>
                   <div className="text-xs text-zinc-400">Videos encontrados</div>
                 </div>
@@ -669,11 +874,11 @@ export default function App() {
               <span>
                 Total detectado:{" "}
                 <strong className="text-zinc-200">
-                  {scanResult.total_files} archivos
+                  {activeScan.total_files} archivos
                 </strong>
               </span>
               <span className="font-mono text-sm font-semibold text-emerald-400">
-                {formatBytes(scanResult.total_bytes)}
+                {formatBytes(activeScan.total_bytes)}
               </span>
             </div>
           </div>
@@ -715,6 +920,11 @@ export default function App() {
               verificados ({formatBytes(summary.total_bytes)}). Reporte guardado
               en: <span className="font-mono text-zinc-400">{summary.report_path}</span>
             </p>
+            {summary.notes.map((note) => (
+              <p key={note} className="mt-2 text-xs text-amber-300">
+                {note}
+              </p>
+            ))}
             {summary.errors.length > 0 && (
               <div className="mt-2 rounded-lg border border-red-500/30 bg-red-950/30 p-2.5 text-xs text-red-300">
                 Se encontraron {summary.errors.length} error(es) durante la copia.

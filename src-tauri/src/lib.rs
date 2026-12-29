@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Local, NaiveDateTime, TimeDelta};
+use nom_exif::{ExifTag, MediaParser, MediaSource};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -18,11 +20,24 @@ pub struct ScanResult {
     pub already_ingested: usize,
     pub new_files: usize,
     pub safe_to_format: bool,
+    pub camera_model: Option<String>,
+    pub first_capture: Option<String>,
+    pub last_capture: Option<String>,
+}
+
+/// Una tarjeta (o carpeta) de una cámara dentro de un evento multicámara.
+#[derive(Debug, Deserialize, Clone)]
+pub struct CardSource {
+    pub path: String,
+    #[serde(default)]
+    pub camera: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct IngestRequest {
     pub source_path: String,
+    #[serde(default)]
+    pub sources: Vec<CardSource>,
     pub client: String,
     pub event: String,
     #[serde(default)]
@@ -56,6 +71,7 @@ pub struct IngestSummary {
     pub total_bytes: u64,
     pub verified_ok: usize,
     pub errors: Vec<String>,
+    pub notes: Vec<String>,
     pub report_path: String,
 }
 
@@ -107,13 +123,7 @@ fn sanitize_segment(text: &str) -> String {
         .collect()
 }
 
-fn build_file_name(
-    year: u64,
-    client_or_event: &str,
-    session_name: &str,
-    sequence_number: usize,
-    extension: &str,
-) -> String {
+fn build_file_prefix(year: u64, client_or_event: &str, session_name: &str) -> String {
     let clean_client = {
         let s = sanitize_segment(client_or_event);
         if s.is_empty() {
@@ -130,13 +140,44 @@ fn build_file_name(
             s
         }
     };
-    let seq = format!("{:04}", sequence_number);
-    let clean_ext = extension.trim_start_matches('.').to_lowercase();
+    format!("{} - {} - {} - ", year, clean_client, clean_session)
+}
 
-    format!(
-        "{} - {} - {} - {}.{}",
-        year, clean_client, clean_session, seq, clean_ext
-    )
+fn build_file_name(
+    year: u64,
+    client_or_event: &str,
+    session_name: &str,
+    sequence_number: usize,
+    extension: &str,
+) -> String {
+    let prefix = build_file_prefix(year, client_or_event, session_name);
+    let clean_ext = extension.trim_start_matches('.').to_lowercase();
+    format!("{}{:04}.{}", prefix, sequence_number, clean_ext)
+}
+
+/// Devuelve el siguiente número de secuencia libre en `dir` para los archivos
+/// cuyo nombre empieza con `prefix`. Si la carpeta no existe, devuelve 1.
+/// Ignora mayúsculas/minúsculas porque Windows y macOS tampoco las distinguen.
+fn next_sequence_in_dir(dir: &Path, prefix: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 1;
+    };
+    let prefix = prefix.to_lowercase();
+    let mut max_seq: usize = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(seq) = stem
+            .to_lowercase()
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.parse::<usize>().ok())
+        {
+            max_seq = max_seq.max(seq);
+        }
+    }
+    max_seq + 1
 }
 
 fn is_raw_extension(ext: &str) -> bool {
@@ -165,6 +206,65 @@ enum MediaKind {
     Raw,
     Jpg,
     Video,
+}
+
+impl MediaKind {
+    fn is_photo(self) -> bool {
+        matches!(self, MediaKind::Raw | MediaKind::Jpg)
+    }
+}
+
+/// Un archivo por copiar, con la tarjeta y la cámara de donde viene.
+struct SourceFile {
+    path: PathBuf,
+    root: PathBuf,
+    camera: String,
+    kind: MediaKind,
+    captured: Option<NaiveDateTime>,
+}
+
+/// Fecha de modificación del archivo, en hora local.
+fn modified_time(path: &Path) -> Option<NaiveDateTime> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(DateTime::<Local>::from(modified).naive_local())
+}
+
+/// Hora de captura y modelo de cámara. En fotos usa el EXIF; en videos, y en
+/// fotos cuyo EXIF no se pueda leer, usa la fecha del archivo.
+fn capture_info(
+    parser: &mut MediaParser,
+    path: &Path,
+    kind: MediaKind,
+) -> (Option<NaiveDateTime>, Option<String>) {
+    if !kind.is_photo() {
+        return (modified_time(path), None);
+    }
+    let exif: Option<nom_exif::Exif> = MediaSource::open(path)
+        .ok()
+        .and_then(|source| parser.parse_exif(source).ok())
+        .map(Into::into);
+    let Some(exif) = exif else {
+        return (modified_time(path), None);
+    };
+
+    let model = exif
+        .get(ExifTag::Model)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_matches(['\0', ' ']).to_string())
+        .filter(|s| !s.is_empty());
+    // "72" significa 0.72 segundos; ordena las ráfagas dentro del mismo segundo.
+    let millis = exif
+        .get(ExifTag::SubSecTimeOriginal)
+        .and_then(|v| v.as_str())
+        .and_then(|s| format!("0.{}", s.trim_matches(['\0', ' '])).parse::<f64>().ok())
+        .map(|f| (f * 1000.0) as i64)
+        .unwrap_or(0);
+    let captured = exif
+        .get(ExifTag::DateTimeOriginal)
+        .and_then(|v| v.as_datetime())
+        .map(|d| d.into_naive() + TimeDelta::milliseconds(millis))
+        .or_else(|| modified_time(path));
+    (captured, model)
 }
 
 fn collect_files(dir: &Path, include_jpg: bool, files: &mut Vec<(PathBuf, MediaKind)>) {
@@ -200,7 +300,52 @@ fn hash_file_xxh64(path: &Path) -> Result<u64, std::io::Error> {
     Ok(hasher.digest())
 }
 
+fn same_content(a: &Path, b: &Path) -> bool {
+    let size = |p: &Path| fs::metadata(p).map(|m| m.len()).ok();
+    if size(a).is_none() || size(a) != size(b) {
+        return false;
+    }
+    matches!((hash_file_xxh64(a), hash_file_xxh64(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Copia `src` a `dst` y verifica el resultado. Nunca reemplaza un archivo
+/// distinto: si `dst` ya existe solo se acepta cuando el contenido es idéntico.
+/// Se escribe en un archivo temporal que toma el nombre final al verificarse.
 fn copy_and_verify(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
+    if dst.exists() {
+        if same_content(src, dst) {
+            let bytes = fs::metadata(dst).map_err(|e| e.to_string())?.len();
+            let hash = hash_file_xxh64(dst).map_err(|e| e.to_string())?;
+            return Ok((bytes, hash));
+        }
+        return Err(format!(
+            "Ya existe otro archivo con ese nombre y no se sobrescribió: {}",
+            dst.display()
+        ));
+    }
+
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".cardexpart");
+    let tmp = PathBuf::from(tmp);
+    let result = copy_to_temp(src, &tmp).and_then(|ok| {
+        // En Windows el antivirus puede retener el archivo un instante.
+        let mut attempts = 0;
+        while let Err(e) = fs::rename(&tmp, dst) {
+            attempts += 1;
+            if attempts >= 10 {
+                return Err(e.to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok(ok)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn copy_to_temp(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -223,7 +368,12 @@ fn copy_and_verify(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
         total_bytes += n as u64;
     }
 
+    // Conserva la fecha original: sirve para ordenar los videos de un evento.
+    if let Ok(modified) = src_file.metadata().and_then(|m| m.modified()) {
+        let _ = dst_file.set_modified(modified);
+    }
     dst_file.sync_all().map_err(|e| e.to_string())?;
+    drop(dst_file);
     let src_hash = src_hasher.digest();
     let dst_hash = hash_file_xxh64(dst).map_err(|e| e.to_string())?;
 
@@ -255,7 +405,11 @@ fn list_drives() -> Vec<String> {
 }
 
 #[tauri::command]
-async fn scan_card(path: String, include_jpg: bool) -> Result<ScanResult, String> {
+async fn scan_card(
+    path: String,
+    include_jpg: bool,
+    include_times: Option<bool>,
+) -> Result<ScanResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = Path::new(&path);
         if !root.exists() {
@@ -284,6 +438,22 @@ async fn scan_card(path: String, include_jpg: bool) -> Result<ScanResult, String
         let photo_count = raw_count + jpg_count;
         let total_files = files.len();
 
+        // Solo para multicámara: horario que cubre la tarjeta y modelo de cámara.
+        let mut camera_model = None;
+        let mut times = Vec::new();
+        if include_times.unwrap_or(false) {
+            let mut parser = MediaParser::new();
+            for (file_path, kind) in &files {
+                if photo_count > 0 && !kind.is_photo() {
+                    continue;
+                }
+                let (captured, model) = capture_info(&mut parser, file_path, *kind);
+                times.extend(captured);
+                camera_model = camera_model.or(model);
+            }
+        }
+        let as_text = |t: &NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%S").to_string();
+
         Ok(ScanResult {
             raw_count,
             jpg_count,
@@ -294,6 +464,9 @@ async fn scan_card(path: String, include_jpg: bool) -> Result<ScanResult, String
             already_ingested: 0,
             new_files: total_files,
             safe_to_format: false,
+            camera_model,
+            first_capture: times.iter().min().map(as_text),
+            last_capture: times.iter().max().map(as_text),
         })
     })
     .await
@@ -302,22 +475,76 @@ async fn scan_card(path: String, include_jpg: bool) -> Result<ScanResult, String
 
 #[tauri::command]
 async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSummary, String> {
-    let source_root = PathBuf::from(&request.source_path);
-    if !source_root.exists() {
-        return Err(format!(
-            "La ruta de origen no existe: {}",
-            request.source_path
-        ));
+    let is_multicam = request.workflow == "multicam";
+    let cards = if is_multicam && !request.sources.is_empty() {
+        request.sources.clone()
+    } else {
+        vec![CardSource {
+            path: request.source_path.clone(),
+            camera: String::new(),
+        }]
+    };
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for card in &cards {
+        let path = PathBuf::from(&card.path);
+        if !path.exists() {
+            return Err(format!("La ruta de origen no existe: {}", card.path));
+        }
+        let root = fs::canonicalize(&path).unwrap_or(path);
+        if roots
+            .iter()
+            .any(|r| r.starts_with(&root) || root.starts_with(r))
+        {
+            return Err(format!(
+                "La tarjeta {} está repetida o dentro de otra de la lista.",
+                card.path
+            ));
+        }
+        roots.push(root);
     }
 
-    let mut files = Vec::new();
-    collect_files(&source_root, request.include_jpg, &mut files);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut files: Vec<SourceFile> = Vec::new();
+    for card in &cards {
+        let root = PathBuf::from(&card.path);
+        let mut found = Vec::new();
+        collect_files(&root, request.include_jpg, &mut found);
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        files.extend(found.into_iter().map(|(path, kind)| SourceFile {
+            path,
+            root: root.clone(),
+            camera: card.camera.trim().to_string(),
+            kind,
+            captured: None,
+        }));
+    }
+
+    // Multicámara: se intercalan todas las cámaras por hora de captura. El orden
+    // es estable, así que a igual hora se respeta el orden dentro de la tarjeta.
+    if is_multicam {
+        let _ = app.emit(
+            "ingest-progress",
+            IngestProgress {
+                current_file: String::new(),
+                processed_files: 0,
+                total_files: files.len(),
+                processed_bytes: 0,
+                total_bytes: 0,
+                speed_mbps: 0.0,
+                status: "Ordenando por hora de captura...".to_string(),
+            },
+        );
+        let mut parser = MediaParser::new();
+        for file in &mut files {
+            file.captured = capture_info(&mut parser, &file.path, file.kind).0;
+        }
+        files.sort_by_key(|f| f.captured.unwrap_or(NaiveDateTime::MAX));
+    }
 
     let total_files = files.len();
     let total_bytes: u64 = files
         .iter()
-        .filter_map(|(p, _)| fs::metadata(p).ok().map(|m| m.len()))
+        .filter_map(|f| fs::metadata(&f.path).ok().map(|m| m.len()))
         .sum();
 
     let year = request
@@ -329,8 +556,67 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
     let backup_videos_root = request.backup_videos_dest.trim().to_string();
 
     let mut history = load_history();
-    let mut photo_seq: usize = 1;
-    let mut video_seq: usize = 1;
+
+    let event_dir = |root: &str| {
+        PathBuf::from(root)
+            .join(&request.client)
+            .join(&request.event)
+    };
+
+    // Raíz del backup adicional para fotos o videos, si está activado.
+    let backup_root = |is_photo: bool| -> Option<&str> {
+        let root = if is_photo {
+            backup_photos_root.as_str()
+        } else {
+            backup_videos_root.as_str()
+        };
+        (request.backup_enabled && !root.is_empty()).then_some(root)
+    };
+
+    // La numeración sigue después del número más alto que exista en el disco
+    // principal O en el backup, para que ambos usen siempre el mismo nombre.
+    let seq_prefix = build_file_prefix(year, &request.client, &request.event);
+    let next_sequence = |is_photo: bool| -> usize {
+        let (root, sub) = if is_photo {
+            (&request.photos_dest, "Fotos")
+        } else {
+            (&request.videos_dest, "Videos")
+        };
+        let primary = next_sequence_in_dir(&event_dir(root).join(sub), &seq_prefix);
+        let backup = backup_root(is_photo)
+            .map(|r| next_sequence_in_dir(&event_dir(r).join(sub), &seq_prefix))
+            .unwrap_or(1);
+        primary.max(backup)
+    };
+    let mut photo_seq = next_sequence(true);
+    let mut video_seq = next_sequence(false);
+
+    // Respaldo de campo: los archivos conservan su nombre original. Si en el
+    // evento ya hay archivos distintos con esos nombres, esta tarjeta va
+    // completa a "Tarjeta 2", "Tarjeta 3"... en el principal y en el backup.
+    let mut notes: Vec<String> = Vec::new();
+    let mut card_dir = PathBuf::new();
+    if request.workflow == "backup" {
+        let mut n = 1;
+        while files.iter().any(|f| {
+            let rel = f.path.strip_prefix(&f.root).unwrap_or(&f.path);
+            let is_photo = f.kind.is_photo();
+            std::iter::once(request.photos_dest.as_str())
+                .chain(backup_root(is_photo))
+                .map(|root| event_dir(root).join(&card_dir).join(rel))
+                .any(|dst| dst.exists() && !same_content(&f.path, &dst))
+        }) {
+            n += 1;
+            card_dir = PathBuf::from(format!("Tarjeta {}", n));
+        }
+        if n > 1 {
+            notes.push(format!(
+                "Este evento ya tenía archivos distintos con los mismos nombres. Para no sobrescribirlos, esta tarjeta se guardó en la subcarpeta \"Tarjeta {}\".",
+                n
+            ));
+        }
+    }
+
     let mut processed_files = 0;
     let mut processed_bytes: u64 = 0;
     let mut verified_ok = 0;
@@ -341,106 +627,74 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         format!("Evento: {}", request.event),
         format!("Año: {}", year),
         format!("Flujo: {}", request.workflow),
-        format!("Origen: {}", request.source_path),
+        format!(
+            "Origen: {}",
+            cards
+                .iter()
+                .map(|c| {
+                    if c.camera.trim().is_empty() {
+                        c.path.clone()
+                    } else {
+                        format!("{} ({})", c.camera.trim(), c.path)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         format!(
             "Backup adicional: {}",
             if request.backup_enabled { "Sí" } else { "No" }
         ),
         format!("Total archivos: {}", total_files),
-        "----------------------------------------".to_string(),
     ];
+    report_lines.extend(notes.iter().map(|n| format!("Nota: {}", n)));
+    report_lines.push("----------------------------------------".to_string());
 
     let start_time = Instant::now();
 
-    for (file_path, kind) in files {
-        let is_photo = matches!(kind, MediaKind::Raw | MediaKind::Jpg);
-        let original_name = file_path
+    for source in &files {
+        let file_path = &source.path;
+        let is_photo = source.kind.is_photo();
+        let file_name = file_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("archivo");
+        // En multicámara dos tarjetas pueden traer el mismo nombre original:
+        // el reporte indica también la cámara y la hora de captura.
+        let mut original_name = file_name.to_string();
+        if !source.camera.is_empty() {
+            original_name = format!("[{}] {}", source.camera, original_name);
+        }
+        if let Some(captured) = source.captured {
+            original_name = format!(
+                "{} ({})",
+                original_name,
+                captured.format("%Y-%m-%d %H:%M:%S")
+            );
+        }
 
         let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-        let (dest_path, backup_path) = if request.workflow == "backup" {
-            let rel = file_path.strip_prefix(&source_root).unwrap_or(&file_path);
-            let primary = PathBuf::from(&request.photos_dest)
-                .join(&request.client)
-                .join(&request.event)
-                .join(rel);
-
-            let backup = if request.backup_enabled {
-                if is_photo && !backup_photos_root.is_empty() {
-                    Some(
-                        PathBuf::from(&backup_photos_root)
-                            .join(&request.client)
-                            .join(&request.event)
-                            .join(rel),
-                    )
-                } else if !is_photo && !backup_videos_root.is_empty() {
-                    Some(
-                        PathBuf::from(&backup_videos_root)
-                            .join(&request.client)
-                            .join(&request.event)
-                            .join(rel),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            (primary, backup)
+        // El backup recibe exactamente la misma ruta y nombre que el principal.
+        let (dest_root, rel_dest) = if request.workflow == "backup" {
+            let rel = file_path.strip_prefix(&source.root).unwrap_or(file_path);
+            (&request.photos_dest, card_dir.join(rel))
         } else if is_photo {
-            let new_name = build_file_name(year, &request.client, &request.event, photo_seq, ext);
+            let name = build_file_name(year, &request.client, &request.event, photo_seq, ext);
             photo_seq += 1;
-            let primary = PathBuf::from(&request.photos_dest)
-                .join(&request.client)
-                .join(&request.event)
-                .join("Fotos")
-                .join(&new_name);
-
-            let backup = if request.backup_enabled && !backup_photos_root.is_empty() {
-                Some(
-                    PathBuf::from(&backup_photos_root)
-                        .join(&request.client)
-                        .join(&request.event)
-                        .join("Fotos")
-                        .join(&new_name),
-                )
-            } else {
-                None
-            };
-
-            (primary, backup)
+            (&request.photos_dest, Path::new("Fotos").join(name))
         } else {
-            let new_name = build_file_name(year, &request.client, &request.event, video_seq, ext);
+            let name = build_file_name(year, &request.client, &request.event, video_seq, ext);
             video_seq += 1;
-            let primary = PathBuf::from(&request.videos_dest)
-                .join(&request.client)
-                .join(&request.event)
-                .join("Videos")
-                .join(&new_name);
-
-            let backup = if request.backup_enabled && !backup_videos_root.is_empty() {
-                Some(
-                    PathBuf::from(&backup_videos_root)
-                        .join(&request.client)
-                        .join(&request.event)
-                        .join("Videos")
-                        .join(&new_name),
-                )
-            } else {
-                None
-            };
-
-            (primary, backup)
+            (&request.videos_dest, Path::new("Videos").join(name))
         };
+        let dest_path = event_dir(dest_root).join(&rel_dest);
+        let backup_path = backup_root(is_photo).map(|root| event_dir(root).join(&rel_dest));
 
         let _ = app.emit(
             "ingest-progress",
             IngestProgress {
-                current_file: original_name.to_string(),
+                current_file: file_name.to_string(),
                 processed_files,
                 total_files,
                 processed_bytes,
@@ -457,7 +711,7 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
             },
         );
 
-        match copy_and_verify(&file_path, &dest_path) {
+        match copy_and_verify(file_path, &dest_path) {
             Ok((bytes, hash)) => {
                 let hex = format!("{:016x}", hash);
                 history.ingested_hashes.insert(hex.clone());
@@ -475,7 +729,7 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
                     let _ = app.emit(
                         "ingest-progress",
                         IngestProgress {
-                            current_file: original_name.to_string(),
+                            current_file: file_name.to_string(),
                             processed_files,
                             total_files,
                             processed_bytes,
@@ -528,7 +782,12 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         .join(&request.event);
     fs::create_dir_all(&report_dir).map_err(|e| e.to_string())?;
     let report_path = report_dir.join("reporte_ingesta.txt");
-    fs::write(&report_path, report_lines.join("\n")).map_err(|e| e.to_string())?;
+    let mut report_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&report_path)
+        .map_err(|e| e.to_string())?;
+    writeln!(report_file, "\n{}\n", report_lines.join("\n")).map_err(|e| e.to_string())?;
 
     let _ = app.emit(
         "ingest-progress",
@@ -548,6 +807,7 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         total_bytes,
         verified_ok,
         errors,
+        notes,
         report_path: report_path.to_string_lossy().to_string(),
     })
 }
