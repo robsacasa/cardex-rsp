@@ -33,6 +33,7 @@ interface ScanResult {
   jpg_count: number;
   photo_count: number;
   video_count: number;
+  other_count: number;
   total_files: number;
   total_bytes: number;
   already_ingested: number;
@@ -145,9 +146,10 @@ export default function App() {
   const [summary, setSummary] = useState<IngestSummary | null>(null);
 
   const isMulticam = workflow === "multicam";
+  const isFieldBackup = workflow === "backup";
 
   // En multicámara, los contadores suman todas las tarjetas de la lista
-  const sum = (key: "raw_count" | "jpg_count" | "video_count" | "total_files" | "total_bytes") =>
+  const sum = (key: "raw_count" | "jpg_count" | "video_count" | "other_count" | "total_files" | "total_bytes") =>
     cards.reduce((total, c) => total + c.scan[key], 0);
   const activeScan = !isMulticam
     ? scanResult
@@ -156,10 +158,18 @@ export default function App() {
         raw_count: sum("raw_count"),
         jpg_count: sum("jpg_count"),
         video_count: sum("video_count"),
+        other_count: sum("other_count"),
         total_files: sum("total_files"),
         total_bytes: sum("total_bytes"),
       }
     : null;
+
+  // Cada modo cuenta archivos distintos: hay que escanear de nuevo al cambiar
+  function changeWorkflow(next: WorkflowType) {
+    if (next === workflow) return;
+    setWorkflow(next);
+    setScanResult(null);
+  }
 
   useEffect(() => {
     detectDrives();
@@ -262,6 +272,7 @@ export default function App() {
         path: sourcePath.trim(),
         includeJpg,
         includeTimes: isMulticam,
+        fullCopy: isFieldBackup,
       });
       if (!isMulticam) {
         setScanResult(result);
@@ -295,7 +306,11 @@ export default function App() {
       return;
     }
     if (!photosDest.trim()) {
-      setError("Selecciona la carpeta destino raíz para Fotos.");
+      setError(
+        isFieldBackup
+          ? "Selecciona la carpeta destino raíz."
+          : "Selecciona la carpeta destino raíz para Fotos."
+      );
       return;
     }
     const finalVideosDest = videosDest.trim() || photosDest.trim();
@@ -427,7 +442,7 @@ export default function App() {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <button
               type="button"
-              onClick={() => setWorkflow("backup")}
+              onClick={() => changeWorkflow("backup")}
               className={`rounded-xl border p-4 text-left transition ${
                 workflow === "backup"
                   ? "border-emerald-500/70 bg-emerald-950/20"
@@ -443,13 +458,13 @@ export default function App() {
                 Respaldo de campo
               </div>
               <p className="mt-1.5 text-xs text-zinc-400">
-                Copia exacta de la tarjeta preservando su estructura original.
+                Copia completa de la tarjeta: todos sus archivos, con sus carpetas y nombres.
               </p>
             </button>
 
             <button
               type="button"
-              onClick={() => setWorkflow("single")}
+              onClick={() => changeWorkflow("single")}
               className={`rounded-xl border p-4 text-left transition ${
                 workflow === "single"
                   ? "border-emerald-500/70 bg-emerald-950/20"
@@ -471,7 +486,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setWorkflow("multicam")}
+              onClick={() => changeWorkflow("multicam")}
               className={`rounded-xl border p-4 text-left transition ${
                 workflow === "multicam"
                   ? "border-emerald-500/70 bg-emerald-950/20"
@@ -507,7 +522,7 @@ export default function App() {
                   ¿No las sincronizaste? Usa{" "}
                   <button
                     type="button"
-                    onClick={() => setWorkflow("single")}
+                    onClick={() => changeWorkflow("single")}
                     className="font-medium text-amber-100 underline underline-offset-2 hover:text-white"
                   >
                     Tarjeta individual
@@ -688,7 +703,9 @@ export default function App() {
           {/* Destinos */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">Destino raíz Fotos</label>
+              <label className="text-xs text-zinc-400">
+                {isFieldBackup ? "Destino raíz" : "Destino raíz Fotos"}
+              </label>
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -706,25 +723,27 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">Destino raíz Videos</label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={videosDest}
-                  onChange={(e) => setVideosDest(e.target.value)}
-                  placeholder="Ej. D:\Proyectos"
-                  className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => pickFolder(setVideosDest)}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-xs text-zinc-200 transition hover:bg-zinc-800"
-                >
-                  Browse
-                </button>
+            {!isFieldBackup && (
+              <div className="space-y-1.5">
+                <label className="text-xs text-zinc-400">Destino raíz Videos</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={videosDest}
+                    onChange={(e) => setVideosDest(e.target.value)}
+                    placeholder="Ej. D:\Proyectos"
+                    className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => pickFolder(setVideosDest)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-xs text-zinc-200 transition hover:bg-zinc-800"
+                  >
+                    Browse
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Backup opcional */}
@@ -747,14 +766,14 @@ export default function App() {
               <div className="mt-3 grid grid-cols-1 gap-3 pl-6 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label className="text-xs text-zinc-400">
-                    Ruta backup Fotos
+                    {isFieldBackup ? "Ruta backup" : "Ruta backup Fotos"}
                   </label>
                   <div className="flex gap-2">
                     <input
                       type="text"
                       value={backupPhotosDest}
                       onChange={(e) => setBackupPhotosDest(e.target.value)}
-                      placeholder="Ej. E:\Backup\Fotos"
+                      placeholder={isFieldBackup ? "Ej. E:\\Backup" : "Ej. E:\\Backup\\Fotos"}
                       className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
                     />
                     <button
@@ -767,42 +786,50 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs text-zinc-400">
-                    Ruta backup Videos
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={backupVideosDest}
-                      onChange={(e) => setBackupVideosDest(e.target.value)}
-                      placeholder="Ej. E:\Backup\Videos"
-                      className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => pickFolder(setBackupVideosDest)}
-                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 transition hover:bg-zinc-800"
-                    >
-                      Browse
-                    </button>
+                {!isFieldBackup && (
+                  <div className="space-y-1.5">
+                    <label className="text-xs text-zinc-400">
+                      Ruta backup Videos
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={backupVideosDest}
+                        onChange={(e) => setBackupVideosDest(e.target.value)}
+                        placeholder="Ej. E:\Backup\Videos"
+                        className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => pickFolder(setBackupVideosDest)}
+                        className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 transition hover:bg-zinc-800"
+                      >
+                        Browse
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             )}
           </div>
 
           {/* Checkbox JPG + botón iniciar */}
           <div className="flex flex-col items-start justify-between gap-4 pt-2 sm:flex-row sm:items-center">
-            <label className="flex cursor-pointer items-center gap-2.5 text-sm text-zinc-300">
-              <input
-                type="checkbox"
-                checked={includeJpg}
-                onChange={(e) => setIncludeJpg(e.target.checked)}
-                className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
-              />
-              Incluir archivos JPG/HEIF junto con los RAW
-            </label>
+            {isFieldBackup ? (
+              <p className="text-sm text-zinc-300">
+                Se copian todos los archivos de la tarjeta, también XML y audio.
+              </p>
+            ) : (
+              <label className="flex cursor-pointer items-center gap-2.5 text-sm text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={includeJpg}
+                  onChange={(e) => setIncludeJpg(e.target.checked)}
+                  className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+                />
+                Incluir archivos JPG/HEIF junto con los RAW
+              </label>
+            )}
 
             <button
               type="button"
@@ -881,6 +908,17 @@ export default function App() {
                 {formatBytes(activeScan.total_bytes)}
               </span>
             </div>
+            {activeScan.other_count > 0 && (
+              <p
+                className={`mt-2 text-xs ${
+                  isFieldBackup ? "text-zinc-400" : "text-amber-300"
+                }`}
+              >
+                {isFieldBackup
+                  ? `Incluye otros archivos de la cámara (XML, audio, índices): ${activeScan.other_count}.`
+                  : `Archivos que no son fotos ni videos (XML, audio, índices): ${activeScan.other_count}. Este modo no los copia; si los necesitas, usa Respaldo de campo.`}
+              </p>
+            )}
           </div>
         )}
 

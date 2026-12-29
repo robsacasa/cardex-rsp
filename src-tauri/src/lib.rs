@@ -15,6 +15,8 @@ pub struct ScanResult {
     pub jpg_count: usize,
     pub photo_count: usize,
     pub video_count: usize,
+    /// Archivos que no son fotos ni videos. Solo Respaldo de campo los copia.
+    pub other_count: usize,
     pub total_files: usize,
     pub total_bytes: u64,
     pub already_ingested: usize,
@@ -206,11 +208,32 @@ enum MediaKind {
     Raw,
     Jpg,
     Video,
+    /// XML, audio, índices de la cámara y cualquier otro archivo.
+    Other,
 }
 
 impl MediaKind {
     fn is_photo(self) -> bool {
         matches!(self, MediaKind::Raw | MediaKind::Jpg)
+    }
+
+    fn of(path: &Path) -> Self {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if is_raw_extension(ext) => MediaKind::Raw,
+            Some(ext) if is_jpg_extension(ext) => MediaKind::Jpg,
+            Some(ext) if is_video_extension(ext) => MediaKind::Video,
+            _ => MediaKind::Other,
+        }
+    }
+
+    /// Respaldo de campo copia todo; los otros modos, solo fotos y videos.
+    fn is_wanted(self, full_copy: bool, include_jpg: bool) -> bool {
+        match self {
+            _ if full_copy => true,
+            MediaKind::Raw | MediaKind::Video => true,
+            MediaKind::Jpg => include_jpg,
+            MediaKind::Other => false,
+        }
     }
 }
 
@@ -267,20 +290,68 @@ fn capture_info(
     (captured, model)
 }
 
-fn collect_files(dir: &Path, include_jpg: bool, files: &mut Vec<(PathBuf, MediaKind)>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_files(&path, include_jpg, files);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if is_raw_extension(ext) {
-                    files.push((path, MediaKind::Raw));
-                } else if include_jpg && is_jpg_extension(ext) {
-                    files.push((path, MediaKind::Jpg));
-                } else if is_video_extension(ext) {
-                    files.push((path, MediaKind::Video));
+/// Carpetas y archivos que crea el sistema operativo, no la cámara.
+fn is_system_item(name: &str) -> bool {
+    name.starts_with("._")
+        || matches!(
+            name.to_lowercase().as_str(),
+            "system volume information"
+                | "$recycle.bin"
+                | ".trashes"
+                | ".spotlight-v100"
+                | ".fseventsd"
+                | ".temporaryitems"
+                | ".ds_store"
+                | "thumbs.db"
+                | "desktop.ini"
+        )
+}
+
+/// Todo lo que contiene una tarjeta. Lo que no se pueda leer queda en `errors`
+/// para que una copia incompleta nunca parezca completa.
+#[derive(Default)]
+struct CardContents {
+    files: Vec<(PathBuf, MediaKind)>,
+    dirs: Vec<PathBuf>,
+    errors: Vec<String>,
+}
+
+impl CardContents {
+    fn read(root: &Path) -> Self {
+        let mut contents = Self::default();
+        contents.walk(root);
+        contents.files.sort_by(|a, b| a.0.cmp(&b.0));
+        contents
+    }
+
+    fn walk(&mut self, dir: &Path) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.errors
+                    .push(format!("No se pudo leer la carpeta {}: {}", dir.display(), e));
+                return;
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    self.errors
+                        .push(format!("No se pudo leer un elemento de {}: {}", dir.display(), e));
+                    continue;
                 }
+            };
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string());
+            if name.is_some_and(|n| is_system_item(&n)) {
+                continue;
+            }
+            if path.is_dir() {
+                self.dirs.push(path.clone());
+                self.walk(&path);
+            } else {
+                let kind = MediaKind::of(&path);
+                self.files.push((path, kind));
             }
         }
     }
@@ -409,6 +480,7 @@ async fn scan_card(
     path: String,
     include_jpg: bool,
     include_times: Option<bool>,
+    full_copy: Option<bool>,
 ) -> Result<ScanResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = Path::new(&path);
@@ -416,8 +488,13 @@ async fn scan_card(
             return Err(format!("La ruta no existe: {}", path));
         }
 
-        let mut files = Vec::new();
-        collect_files(root, include_jpg, &mut files);
+        let full_copy = full_copy.unwrap_or(false);
+        let mut files = CardContents::read(root).files;
+        let other_count = files
+            .iter()
+            .filter(|(_, kind)| matches!(kind, MediaKind::Other))
+            .count();
+        files.retain(|(_, kind)| kind.is_wanted(full_copy, include_jpg));
 
         let mut raw_count = 0;
         let mut jpg_count = 0;
@@ -429,6 +506,7 @@ async fn scan_card(
                 MediaKind::Raw => raw_count += 1,
                 MediaKind::Jpg => jpg_count += 1,
                 MediaKind::Video => video_count += 1,
+                MediaKind::Other => {}
             }
             if let Ok(meta) = fs::metadata(file_path) {
                 total_bytes += meta.len();
@@ -459,6 +537,7 @@ async fn scan_card(
             jpg_count,
             photo_count,
             video_count,
+            other_count,
             total_files,
             total_bytes,
             already_ingested: 0,
@@ -504,12 +583,22 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         roots.push(root);
     }
 
+    // Respaldo de campo es una copia completa: todos los archivos y carpetas.
+    let full_copy = request.workflow == "backup";
+    let mut errors: Vec<String> = Vec::new();
+    let mut card_dirs: Vec<PathBuf> = Vec::new();
     let mut files: Vec<SourceFile> = Vec::new();
     for card in &cards {
         let root = PathBuf::from(&card.path);
-        let mut found = Vec::new();
-        collect_files(&root, request.include_jpg, &mut found);
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let contents = CardContents::read(&root);
+        errors.extend(contents.errors);
+        if full_copy {
+            card_dirs.extend(contents.dirs.iter().filter_map(|d| {
+                d.strip_prefix(&root).ok().map(Path::to_path_buf)
+            }));
+        }
+        let mut found = contents.files;
+        found.retain(|(_, kind)| kind.is_wanted(full_copy, request.include_jpg));
         files.extend(found.into_iter().map(|(path, kind)| SourceFile {
             path,
             root: root.clone(),
@@ -563,9 +652,10 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
             .join(&request.event)
     };
 
-    // Raíz del backup adicional para fotos o videos, si está activado.
+    // Raíz del backup adicional para fotos o videos, si está activado. Respaldo
+    // de campo guarda la tarjeta completa en un solo lugar, sin dividirla.
     let backup_root = |is_photo: bool| -> Option<&str> {
-        let root = if is_photo {
+        let root = if is_photo || full_copy {
             backup_photos_root.as_str()
         } else {
             backup_videos_root.as_str()
@@ -596,7 +686,7 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
     // completa a "Tarjeta 2", "Tarjeta 3"... en el principal y en el backup.
     let mut notes: Vec<String> = Vec::new();
     let mut card_dir = PathBuf::new();
-    if request.workflow == "backup" {
+    if full_copy {
         let mut n = 1;
         while files.iter().any(|f| {
             let rel = f.path.strip_prefix(&f.root).unwrap_or(&f.path);
@@ -615,12 +705,20 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
                 n
             ));
         }
+        // Las carpetas vacías también forman parte de la estructura de la tarjeta.
+        for root in std::iter::once(request.photos_dest.as_str()).chain(backup_root(true)) {
+            for dir in &card_dirs {
+                let target = event_dir(root).join(&card_dir).join(dir);
+                if let Err(e) = fs::create_dir_all(&target) {
+                    errors.push(format!("No se pudo crear {}: {}", target.display(), e));
+                }
+            }
+        }
     }
 
     let mut processed_files = 0;
     let mut processed_bytes: u64 = 0;
     let mut verified_ok = 0;
-    let mut errors: Vec<String> = Vec::new();
     let mut report_lines: Vec<String> = vec![
         "=== Cardex RSP - Reporte de Ingesta ===".to_string(),
         format!("Cliente: {}", request.client),
@@ -648,6 +746,7 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         format!("Total archivos: {}", total_files),
     ];
     report_lines.extend(notes.iter().map(|n| format!("Nota: {}", n)));
+    report_lines.extend(errors.iter().map(|e| format!("[ERROR] {}", e)));
     report_lines.push("----------------------------------------".to_string());
 
     let start_time = Instant::now();
@@ -676,7 +775,7 @@ async fn start_ingest(app: AppHandle, request: IngestRequest) -> Result<IngestSu
         let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
         // El backup recibe exactamente la misma ruta y nombre que el principal.
-        let (dest_root, rel_dest) = if request.workflow == "backup" {
+        let (dest_root, rel_dest) = if full_copy {
             let rel = file_path.strip_prefix(&source.root).unwrap_or(file_path);
             (&request.photos_dest, card_dir.join(rel))
         } else if is_photo {
